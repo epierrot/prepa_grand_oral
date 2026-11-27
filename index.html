@@ -2673,8 +2673,8 @@ table{border-collapse:collapse;width:100%;font:13px Arial,sans-serif}td,th{borde
 
 </script>
 <script>
-/* Service IA : passe par la capacité `sample` de la plateforme (aucune clé API
-   dans le code). Si elle n'est pas disponible, les actions IA sont signalées
+/* Service IA : passe par la capacité `sample` de la plateforme dans Claude ; hors de
+   Claude, par Albert ou Gemini avec la clé de l'élève (aucune clé API dans le code). Si elle n'est pas disponible, les actions IA sont signalées
    comme indisponibles : aucune réponse n'est simulée. */
 (function () {
   const A = { ready: null, available: false };
@@ -2747,14 +2747,96 @@ table{border-collapse:collapse;width:100%;font:13px Arial,sans-serif}td,th{borde
   };
   A.setAlbert = (cfg, remember) => {
     try { localStorage.removeItem(AL_KEY); sessionStorage.removeItem(AL_KEY); } catch (e) {}
-    if (cfg) (remember ? localStorage : sessionStorage).setItem(AL_KEY, JSON.stringify({ key: cfg.key, model: cfg.model, remember: !!remember }));
+    if (cfg) { (remember ? localStorage : sessionStorage).setItem(AL_KEY, JSON.stringify({ key: cfg.key, model: cfg.model, remember: !!remember })); setPick("albert", remember); }
+    else if (A.pick() === "albert") setPick("");
+    return A.init();
+  };
+
+  /* ── Fournisseur Gemini (Google AI Studio, offre gratuite sans carte bancaire) ──
+     Appel direct depuis le navigateur (Google autorise le CORS) : pas besoin du lanceur.
+     Même règle que pour Albert : la clé reste uniquement dans ce navigateur. */
+  const GE_KEY = "goce.gemini", PICK_KEY = "goce.aiPick";
+  A.GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
+  A.GEMINI_MODELS = [["gemini-2.5-flash", "Gemini 2.5 Flash (recommandé)"], ["gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (plus rapide)"], ["gemini-flash-latest", "Dernier Gemini Flash"]];
+  A.geminiCfg = () => {
+    try { const raw = localStorage.getItem(GE_KEY) || sessionStorage.getItem(GE_KEY); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+  };
+  /* Fournisseur choisi par l'élève quand Albert et Gemini sont tous deux configurés */
+  A.pick = () => { try { return localStorage.getItem(PICK_KEY) || sessionStorage.getItem(PICK_KEY) || ""; } catch (e) { return ""; } };
+  function setPick(v, remember) {
+    try { localStorage.removeItem(PICK_KEY); sessionStorage.removeItem(PICK_KEY); if (v) (remember ? localStorage : sessionStorage).setItem(PICK_KEY, v); } catch (e) {}
+  }
+  function geminiErr(status, body) {
+    let msg = "";
+    try { msg = (JSON.parse(body).error || {}).message || ""; } catch (e) { msg = String(body || ""); }
+    if (status === 401 || status === 403 || (status === 400 && /api key|API_KEY/i.test(msg))) return { code: "auth", message: "Clé API Gemini refusée (invalide, révoquée ou API non activée)." };
+    if (status === 429) return { code: "rate_limited", message: "Quota gratuit Gemini atteint pour le moment : attends une minute (ou demain si la limite du jour est atteinte)." };
+    if (status === 404) return { code: "model", message: "Modèle Gemini introuvable : choisis-en un autre dans Paramètres." };
+    if (status === 500 || status === 503) return { code: "network", message: "Gemini est surchargé : réessaie dans quelques instants." };
+    return { code: "http", message: "Gemini a répondu avec une erreur " + status + (msg ? " : " + msg.slice(0, 160) : "") };
+  }
+  async function geminiFetch(path, key, init) {
+    let r;
+    try { r = await fetch(A.GEMINI_URL + path, Object.assign({}, init, { headers: Object.assign({ "x-goog-api-key": key }, (init && init.headers) || {}) })); }
+    catch (e) {
+      if (e && e.name === "AbortError") throw e;
+      throw { code: "network", message: "Impossible de joindre Gemini : vérifie ta connexion Internet (un filtre réseau du lycée peut aussi bloquer Google AI)." };
+    }
+    if (!r.ok) { let t = ""; try { t = await r.text(); } catch (e) {} throw geminiErr(r.status, t); }
+    return r.json();
+  }
+  function makeGemini(cfg) {
+    const call = async (input, opts, json) => {
+      opts = opts || {};
+      const msgs = typeof input === "string" ? [{ role: "user", content: input }] : input;
+      const sys = msgs.filter(m => m.role === "system").map(m => m.content).join("\n\n");
+      const contents = msgs.filter(m => m.role !== "system").map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: String(m.content || "") }] }));
+      const body = { contents, generationConfig: { temperature: 0.4, maxOutputTokens: 8192 } };
+      if (json) body.generationConfig.responseMimeType = "application/json";
+      if (sys) body.systemInstruction = { parts: [{ text: sys }] };
+      const out = await geminiFetch("/models/" + encodeURIComponent(cfg.model || "gemini-2.5-flash") + ":generateContent", cfg.key, {
+        method: "POST", signal: opts.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+      });
+      const c = out && out.candidates && out.candidates[0];
+      if (!c) {
+        const why = out && out.promptFeedback && out.promptFeedback.blockReason;
+        throw { code: "blocked", message: why ? "Gemini a refusé de répondre (filtre de sécurité : " + why + "). Reformule ta demande." : "Gemini n'a renvoyé aucune réponse." };
+      }
+      /* Les modèles « thinking » peuvent renvoyer des parties de réflexion : on ne garde que le texte final */
+      const text = ((c.content && c.content.parts) || []).filter(p => p && typeof p.text === "string" && !p.thought).map(p => p.text).join("");
+      if (!text && c.finishReason && c.finishReason !== "STOP" && c.finishReason !== "MAX_TOKENS") throw { code: "blocked", message: "Gemini a interrompu sa réponse (" + c.finishReason + "). Réessaie ou reformule." };
+      return { text, truncated: c.finishReason === "MAX_TOKENS" };
+    };
+    const fn = (input, opts) => call(input, opts, false);
+    fn.json = async (prompt, opts) => {
+      const r = await call(prompt + "\n\nIMPORTANT : réponds uniquement avec l'objet JSON, sans texte autour ni balises de code.", opts, true);
+      const t = r.text.replace(/```(?:json)?/gi, "");
+      const i = t.indexOf("{"), j = t.lastIndexOf("}");
+      if (i < 0 || j < i) throw { code: "parse", message: r.truncated ? "Réponse de Gemini coupée (trop longue) : réessaie." : "Réponse de Gemini illisible" };
+      try { return JSON.parse(t.slice(i, j + 1)); } catch (e) { throw { code: "parse", message: "Réponse de Gemini illisible" }; }
+    };
+    return fn;
+  }
+  /* Vérifie la clé en listant les modèles Gemini capables de générer du texte */
+  A.testGemini = async key => {
+    const out = await geminiFetch("/models?pageSize=200", key, { method: "GET" });
+    return ((out && out.models) || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes("generateContent") && /^models\/gemini-/.test(m.name || "") && !/embedding|image|tts|audio|live/i.test(m.name))
+      .map(m => m.name.replace(/^models\//, ""));
+  };
+  A.setGemini = (cfg, remember) => {
+    try { localStorage.removeItem(GE_KEY); sessionStorage.removeItem(GE_KEY); } catch (e) {}
+    if (cfg) { (remember ? localStorage : sessionStorage).setItem(GE_KEY, JSON.stringify({ key: cfg.key, model: cfg.model, remember: !!remember })); setPick("gemini", remember); }
+    else if (A.pick() === "gemini") setPick("");
     return A.init();
   };
 
   A.init = async () => {
     const s = await GO.ui.cap("sample");
-    const al = A.albertCfg();
+    const al = A.albertCfg(), ge = A.geminiCfg(), pick = A.pick();
+    const useGe = ge && ge.key && (pick === "gemini" || !(al && al.key));
     if (s) { A.fn = s; A.provider = "claude"; A.name = "Claude"; }
+    else if (useGe) { A.fn = makeGemini(ge); A.provider = "gemini"; A.name = "Gemini"; }
     else if (al && al.key) { A.fn = makeAlbert(al); A.provider = "albert"; A.name = "Albert"; }
     else { A.fn = null; A.provider = null; A.name = ""; }
     A.available = !!A.fn;
@@ -3147,24 +3229,46 @@ Ancrage local : ${s.local || "aucun"}`;
   const SPE = ["Sciences de l'ingénieur", "Mathématiques", "Physique-chimie", "Numérique et sciences informatiques", "SVT", "SES", "HGGSP"];
 
   V.aiSettings = () => {
-    const A = GO.ai, al = A.albertCfg(), st = V._al || (V._al = { models: null, busy: false, msg: "", err: false });
-    const state = A.provider === "claude" ? `<p class="cloud-st cloud">${I("spark")} IA active : Claude (tu utilises l'application dans Claude). La clé Albert ne sert que dans le fichier ouvert hors de Claude.</p>`
-      : A.provider === "albert" ? `<p class="cloud-st cloud">${I("spark")} IA active : Albert, modèle « ${esc(al.model)} »${al.remember ? ", clé mémorisée sur cet appareil" : ", clé gardée jusqu'à la fermeture de l'onglet"}.</p>`
+    const A = GO.ai, al = A.albertCfg(), ge = A.geminiCfg();
+    const st = V._al || (V._al = { models: null, gmodels: null, busy: false, msg: "", err: false, tab: null });
+    const tab = st.tab || (A.provider === "albert" || A.provider === "gemini" ? A.provider : (al && !ge ? "albert" : "gemini"));
+    const keep = c => c.remember ? ", clé mémorisée sur cet appareil" : ", clé gardée jusqu'à la fermeture de l'onglet";
+    const state = A.provider === "claude" ? `<p class="cloud-st cloud">${I("spark")} IA active : Claude (tu utilises l'application dans Claude). Les clés Albert et Gemini ne servent que dans le fichier ouvert hors de Claude.</p>`
+      : A.provider === "albert" ? `<p class="cloud-st cloud">${I("spark")} IA active : Albert, modèle « ${esc(al.model)} »${keep(al)}.</p>`
+      : A.provider === "gemini" ? `<p class="cloud-st cloud">${I("spark")} IA active : Gemini, modèle « ${esc(ge.model)} »${keep(ge)}.</p>`
       : `<p class="cloud-st local">${I("spark")} Aucune IA active : les fonctions IA sont désactivées, le moteur local fonctionne.</p>`;
-    const models = (st.models && st.models.length ? st.models.map(m => [m, m]) : A.ALBERT_MODELS);
-    const cur = (al && al.model) || "openweight-medium";
-    return `<section class="card sec form" id="ai-set"><h2>${I("spark")} Intelligence artificielle</h2>${state}
-      <p class="muted">Hors de Claude, tu peux brancher <b>Albert</b>, l'IA de l'État français. Crée une clé sur ton compte Albert, puis colle-la ici. La clé reste <b>uniquement dans ce navigateur</b> : elle n'est jamais écrite dans le fichier, ni dans l'export JSON, ni dans la sauvegarde.</p>
+    const tabs = `<div class="fld"><span>Fournisseur d'IA</span><div class="seg" role="group">${[["gemini", "Gemini (Google, gratuit)"], ["albert", "Albert (État)"]].map(([v, l]) => `<button class="${tab === v ? "on" : ""}" data-aitab="${v}" aria-pressed="${tab === v}">${esc(l)}</button>`).join("")}</div></div>`;
+    const sel = (id, models, cur) => `<select id="${id}">${models.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("")}${models.some(m => m[0] === cur) ? "" : `<option value="${esc(cur)}" selected>${esc(cur)}</option>`}</select>`;
+    const ph = c => c && c.key ? "•••••••• " + esc(c.key.slice(-4)) + " (enregistrée)" : "";
+    const msg = st.msg ? `<p class="${st.err ? "error" : "muted"}" role="status">${esc(st.msg)}</p>` : "";
+    let body;
+    if (tab === "gemini") {
+      const models = st.gmodels && st.gmodels.length ? A.GEMINI_MODELS.filter(m => st.gmodels.includes(m[0])).concat(st.gmodels.filter(m => /flash/.test(m) && !A.GEMINI_MODELS.some(x => x[0] === m)).map(m => [m, m])) : A.GEMINI_MODELS;
+      const cur = (ge && ge.model) || "gemini-2.5-flash";
+      body = `<p class="muted"><b>Gemini</b> est l'IA de Google. Sa clé API est <b>gratuite et sans carte bancaire</b> : connecte-toi avec un compte Google sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, clique sur « Create API key », puis colle la clé ici. Gemini fonctionne même en ouvrant le fichier directement, sans le lanceur. La clé reste <b>uniquement dans ce navigateur</b> : elle n'est jamais écrite dans le fichier, ni dans l'export JSON, ni dans la sauvegarde.</p>
+      <div class="two tight"><label class="fld"><span>Clé API Gemini</span><input id="ge-key" type="password" autocomplete="off" spellcheck="false" placeholder="${ph(ge) || "AIza…"}"></label>
+      <label class="fld"><span>Modèle</span>${sel("ge-model", models.length ? models : A.GEMINI_MODELS, cur)}</label></div>
+      <label class="chk"><input type="checkbox" id="ge-rem"${!ge || ge.remember ? " checked" : ""}> Mémoriser la clé sur cet appareil (décoche sur un ordinateur partagé)</label>
+      ${msg}
+      <div class="row"><button class="btn primary" id="ge-save"${st.busy ? " disabled" : ""}>${st.busy ? "Vérification…" : "Vérifier et enregistrer"}</button>${ge ? `<button class="btn ghost" id="ge-del">Supprimer la clé</button>` : ""}</div>
+      <p class="note">Les réponses de Gemini sont produites par une IA et peuvent contenir des erreurs. Avec l'offre gratuite, Google peut utiliser les textes envoyés pour améliorer ses produits : n'y mets pas d'informations personnelles. Les conditions de Google réservent l'API aux personnes majeures. Ne partage jamais ta clé ; si elle fuit, supprime-la sur aistudio.google.com.</p>`;
+    } else {
+      const models = (st.models && st.models.length ? st.models.map(m => [m, m]) : A.ALBERT_MODELS);
+      const cur = (al && al.model) || "openweight-medium";
+      body = `<p class="muted">Hors de Claude, tu peux brancher <b>Albert</b>, l'IA de l'État français. Crée une clé sur ton compte Albert, puis colle-la ici. La clé reste <b>uniquement dans ce navigateur</b> : elle n'est jamais écrite dans le fichier, ni dans l'export JSON, ni dans la sauvegarde.</p>
       ${A.provider !== "claude" && !A.viaRelay ? `<p class="note">Pour qu'Albert réponde, ouvre l'application avec le lanceur fourni (lancer-coach.bat sous Windows, lancer-coach.py ailleurs) : ouvert directement, le navigateur bloque les appels vers Albert.</p>` : ""}
-      <div class="two tight"><label class="fld"><span>Clé API Albert</span><input id="al-key" type="password" autocomplete="off" spellcheck="false" placeholder="${al && al.key ? "•••••••• " + esc(al.key.slice(-4)) + " (enregistrée)" : "sk-…"}"></label>
-      <label class="fld"><span>Modèle</span><select id="al-model">${models.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("")}${models.some(m => m[0] === cur) ? "" : `<option value="${esc(cur)}" selected>${esc(cur)}</option>`}</select></label></div>
+      <div class="two tight"><label class="fld"><span>Clé API Albert</span><input id="al-key" type="password" autocomplete="off" spellcheck="false" placeholder="${ph(al) || "sk-…"}"></label>
+      <label class="fld"><span>Modèle</span>${sel("al-model", models, cur)}</label></div>
       <label class="chk"><input type="checkbox" id="al-rem"${!al || al.remember ? " checked" : ""}> Mémoriser la clé sur cet appareil (décoche sur un ordinateur partagé)</label>
-      ${st.msg ? `<p class="${st.err ? "error" : "muted"}" role="status">${esc(st.msg)}</p>` : ""}
+      ${msg}
       <div class="row"><button class="btn primary" id="al-save"${st.busy ? " disabled" : ""}>${st.busy ? "Vérification…" : "Vérifier et enregistrer"}</button>${al ? `<button class="btn ghost" id="al-del">Supprimer la clé</button>` : ""}</div>
-      <p class="note">Les réponses d'Albert sont produites par une IA et peuvent contenir des erreurs. Ne partage jamais ta clé ; si elle fuit, révoque-la depuis ton compte Albert.</p></section>`;
+      <p class="note">Les réponses d'Albert sont produites par une IA et peuvent contenir des erreurs. Ne partage jamais ta clé ; si elle fuit, révoque-la depuis ton compte Albert.</p>`;
+    }
+    return `<section class="card sec form" id="ai-set"><h2>${I("spark")} Intelligence artificielle</h2>${state}${tabs}${body}</section>`;
   };
   V.bindParametres = root => {
     const sv = root.querySelector("#al-save"), dl = root.querySelector("#al-del"), st = V._al;
+    root.querySelectorAll("[data-aitab]").forEach(b => b.addEventListener("click", () => { if (st.busy) return; st.tab = b.dataset.aitab; st.msg = ""; st.err = false; GO.app.render(true); }));
     sv && sv.addEventListener("click", async () => {
       const old = GO.ai.albertCfg(), typed = root.querySelector("#al-key").value.trim(), key = typed || (old && old.key);
       const model = root.querySelector("#al-model").value, rem = root.querySelector("#al-rem").checked;
@@ -3179,7 +3283,23 @@ Ancrage local : ${s.local || "aucun"}`;
       } catch (e) { st.msg = (e && e.message) || "Vérification impossible."; st.err = true; }
       st.busy = false; GO.app.render(true);
     });
-    dl && dl.addEventListener("click", async () => { await GO.ai.setAlbert(null); st.msg = "Clé supprimée de ce navigateur."; st.err = false; st.models = null; GO.app.render(true); });
+    dl && dl.addEventListener("click", async () => { await GO.ai.setAlbert(null); st.msg = "Clé Albert supprimée de ce navigateur."; st.err = false; st.models = null; GO.app.render(true); });
+    const gs = root.querySelector("#ge-save"), gd = root.querySelector("#ge-del");
+    gs && gs.addEventListener("click", async () => {
+      const old = GO.ai.geminiCfg(), typed = root.querySelector("#ge-key").value.trim(), key = typed || (old && old.key);
+      const model = root.querySelector("#ge-model").value, rem = root.querySelector("#ge-rem").checked;
+      if (!key) { st.msg = "Colle d'abord ta clé API Gemini (aistudio.google.com/apikey)."; st.err = true; GO.app.render(true); return; }
+      st.busy = true; st.msg = ""; GO.app.render(true);
+      try {
+        const list = await GO.ai.testGemini(key);
+        st.gmodels = list.length ? list : null;
+        const m = list.length && !list.includes(model) ? (list.includes("gemini-2.5-flash") ? "gemini-2.5-flash" : (list.find(x => /flash/.test(x)) || list[0])) : model;
+        await GO.ai.setGemini({ key, model: m }, rem);
+        st.msg = "Clé vérifiée : Gemini est actif." + (GO.ai.provider === "claude" ? " (Dans Claude, c'est Claude qui reste utilisé.)" : ""); st.err = false;
+      } catch (e) { st.msg = (e && e.message) || "Vérification impossible."; st.err = true; }
+      st.busy = false; GO.app.render(true);
+    });
+    gd && gd.addEventListener("click", async () => { await GO.ai.setGemini(null); st.msg = "Clé Gemini supprimée de ce navigateur."; st.err = false; st.gmodels = null; GO.app.render(true); });
     const bind = (id, key, ev) => { const el = root.querySelector("#" + id); el && el.addEventListener(ev || "change", () => GO.store.update(st => { st.profile[key] = el.value.trim(); }, null, ev === "input")); };
     bind("p-name", "name", "input"); bind("p-territoire", "territoire", "input");
     bind("p-classe", "classe"); bind("p-spe1", "spe1"); bind("p-spe2", "spe2"); bind("p-niveau", "niveau"); bind("p-date", "dateGO");
@@ -3391,7 +3511,7 @@ Ancrage local : ${s.local || "aucun"}`;
     const res = aiState.forId === s.id ? aiState.result : null;
     const err = aiState.forId === s.id ? aiState.error : null;
     if (!GO.ai.available) {
-      return `<p class="muted">L'assistant IA n'est pas disponible ici. Il fonctionne dans Claude, ou hors de Claude avec une clé API Albert à ajouter dans Paramètres. Les sujets, scores et fiches fonctionnent avec le moteur local ; aucune réponse IA n'est simulée.</p><div class="ai-acts">${Object.values(GO.ai.ACTIONS).map(a => `<button class="btn sm" disabled>${esc(a.label)}</button>`).join("")}</div>`;
+      return `<p class="muted">L'assistant IA n'est pas disponible ici. Il fonctionne dans Claude, ou hors de Claude avec une clé API Gemini (gratuite) ou Albert à ajouter dans Paramètres. Les sujets, scores et fiches fonctionnent avec le moteur local ; aucune réponse IA n'est simulée.</p><div class="ai-acts">${Object.values(GO.ai.ACTIONS).map(a => `<button class="btn sm" disabled>${esc(a.label)}</button>`).join("")}</div>`;
     }
     let out = `<p class="muted">L'IA propose une nouvelle version du sujet en expliquant ses choix. Tu restes libre de l'enregistrer ou non.</p><div class="ai-acts">${Object.entries(GO.ai.ACTIONS).map(([k, a]) => `<button class="btn sm" data-act="ai" data-k="${k}" data-id="${esc(s.id)}"${aiState.busy ? " disabled" : ""}>${esc(a.label)}</button>`).join("")}</div>`;
     if (busy) out += `<div class="ai-busy"><span class="spin"></span>${esc(GO.ai.ACTIONS[aiState.busy].label)} en cours… <button class="btn sm ghost" data-act="ai-cancel">Annuler</button></div>`;
@@ -3678,7 +3798,7 @@ Ancrage local : ${s.local || "aucun"}`;
   }
 
   function aiBox(s) {
-    if (!GO.ai.available) return `<section class="card sec ai-sec"><h2>${I("spark")} Avis du coach IA</h2><p class="muted">L'assistant IA n'est pas disponible ici. Pour l'activer hors de Claude, ajoute une clé API Albert dans Paramètres. Les vérifications automatiques ci-dessus restent actives ; aucune réponse IA n'est simulée.</p></section>`;
+    if (!GO.ai.available) return `<section class="card sec ai-sec"><h2>${I("spark")} Avis du coach IA</h2><p class="muted">L'assistant IA n'est pas disponible ici. Pour l'activer hors de Claude, ajoute une clé API Gemini (gratuite) ou Albert dans Paramètres. Les vérifications automatiques ci-dessus restent actives ; aucune réponse IA n'est simulée.</p></section>`;
     const r = ui.aiFor === s.id ? ui.ai : null;
     return `<section class="card sec ai-sec"><h2>${I("spark")} Avis du coach IA</h2><p class="muted">L'IA relit ton plan et propose des améliorations en expliquant pourquoi. Elle ne rédige pas ton discours.</p>
       <button class="btn sm" data-act="plan-ai" data-id="${esc(s.id)}"${ui.aiBusy ? " disabled" : ""}>${ui.aiBusy ? "Relecture en cours…" : "Demander un avis sur mon plan"}</button>
@@ -4390,7 +4510,7 @@ Réponds uniquement en JSON : {"exa":1-5,"cla":1-5,"str":1-5,"arg":1-5,"pre":1-5
         <div class="two tight mt12"><div class="fld"><span>Niveau du jury</span>${seg("level", [[1, "Accessible"], [2, "Standard"], [3, "Expert"]])}</div>
         <div class="fld"><span>Attitude du jury</span>${seg("tone", [["bienveillant", "Bienveillant"], ["exigeant", "Exigeant"]])}</div>
         <div class="fld"><span>Durée</span>${seg("dur", [[5, "5 min · 3 questions"], [10, "10 min · 5 questions"], [15, "15 min · 7 questions"]])}</div>
-        <div class="fld"><span>Évaluation</span>${GO.ai.available ? seg("ai", [["true", "Par l'IA (" + GO.ai.name + ")"], ["false", "Moteur local"]]) : `<p class="muted">Moteur local. Pour une évaluation par l'IA, ajoute une clé Albert dans Paramètres.</p>`}</div></div>
+        <div class="fld"><span>Évaluation</span>${GO.ai.available ? seg("ai", [["true", "Par l'IA (" + GO.ai.name + ")"], ["false", "Moteur local"]]) : `<p class="muted">Moteur local. Pour une évaluation par l'IA, ajoute une clé Gemini (gratuite) ou Albert dans Paramètres.</p>`}</div></div>
         <button class="btn primary lg mt12" data-act="jury-start">${I("mic")}Commencer la simulation</button>
         <p class="note">Le score est un repère d'entraînement, pas une note du baccalauréat.</p>
       </section>
